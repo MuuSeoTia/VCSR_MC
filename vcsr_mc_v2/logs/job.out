@@ -1,0 +1,10 @@
+### odyssey 2026-11-18T22:37:06Z
+PID    	PROCESS NAME   	GPU(s)	VRAM USED 	SDMA USED	CU OCCUPANCY	
+2203978	Test_LinearSolv	1     	3072774144	0        	0           	
+2203996	Test_LinearSolv	1     	551460864 	0        	0           	
+2203972	mpiexec        	0     	0         	0        	0           	
+2203990	mpiexec        	0     	0         	0        	0           	
+2203979	Test_LinearSolv	1     	2962673664	0        	0           	
+2203997	Test_LinearSolv	1     	4703821824	0        	0           	
+==========================================================================================
+### done 2026-11-19T00:32:28Z status=0

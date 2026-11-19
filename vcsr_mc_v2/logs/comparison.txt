@@ -1,0 +1,14 @@
+300 matrices, 11040 rows; validation failures: none
+
+vcsr_mc_hybrid vs vcsr_mc (300 matrices):
+  geomean time ratio hybrid/plain = 1.063  (hybrid is 1.06x the time)
+  hybrid faster on 61, slower on 239; median ratio 1.024, min 0.430, max 8.925
+  speedup over rocsparse_fp16_row_split: plain 1.703, hybrid 1.602
+  speedup over rocsparse_fp16_nnz_split: plain 0.942, hybrid 0.886
+
+vcsr_mc_fp32_hybrid vs vcsr_mc_fp32 (300 matrices):
+  geomean time ratio hybrid/plain = 1.016  (hybrid is 1.02x the time)
+  hybrid faster on 88, slower on 212; median ratio 1.014, min 0.366, max 7.406
+  speedup over rocsparse_row_split: plain 1.388, hybrid 1.365
+  speedup over rocsparse_nnz_split: plain 0.829, hybrid 0.816
+

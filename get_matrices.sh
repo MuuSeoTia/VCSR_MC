@@ -1,11 +1,11 @@
 #!/bin/bash
-# Download the 200 SuiteSparse matrices listed in bench200/corpus200.csv.
+# Download the 300 SuiteSparse matrices listed in bench300/corpus300.csv.
 
 set -uo pipefail
 cd "$(dirname "$0")"
 mkdir -p logs
-CORPUS="${CORPUS:-bench200/corpus200.csv}"
-D="${D:-$PWD/matrices200}"
+CORPUS="${CORPUS:-bench300/corpus300.csv}"
+D="${D:-$PWD/matrices300}"
 LOG=logs/get_matrices.log
 {
   echo "### corpus: $CORPUS   dest: $D   $(date -u +%Y-%m-%dT%H:%M:%SZ)"
@@ -25,7 +25,10 @@ LOG=logs/get_matrices.log
     rm -rf "$D/.tmp/$name" "$D/.tmp/$name.tar.gz"
   }
   export -f get_one; export D BASE
-  tail -n +2 "$CORPUS" | awk -F, '{print $1, $2}' \
+  # Group and name columns by header: suitesparse_group (or group), name.
+  tr -d '\r' < "$CORPUS" | awk -F, 'NR==1 { for (i=1;i<=NF;i++) { if ($i=="suitesparse_group"||$i=="group") g=i; if ($i=="name") n=i }
+                                       if (!g||!n) { print "corpus needs group and name columns" > "/dev/stderr"; exit 1 }; next }
+                                 { print $g, $n }' \
     | xargs -P 8 -n 2 bash -c 'get_one "$0" "$1"'
   echo "### downloaded: $(ls "$D"/mtx/*.mtx 2>/dev/null | wc -l) / $(($(wc -l < "$CORPUS")-1))"
   echo "### array-format (bad) files: $(grep -lE '^%%MatrixMarket matrix array' "$D"/mtx/*.mtx 2>/dev/null | wc -l)"

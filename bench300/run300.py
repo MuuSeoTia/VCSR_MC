@@ -1,10 +1,12 @@
 #!/usr/bin/env python3
 """Run the selected kernels of spmm_vcsr over the matrices listed in a corpus CSV
-(bench200/corpus200.csv).
+(bench300/corpus300.csv).
 
 One process per (matrix, algo). Each is passed --mtx/--algo/--csv plus the
-arguments in EXTRA, which run.sh sets to --O, --tileK, --segw, --repeat, --warmup
-and --stat; anything not in EXTRA stays at the binary's own default.
+arguments in EXTRA, which run.sh sets to --O, --tileK, --segw, --repeat, --warmup,
+--stat and --rocsparse-alg; anything not in EXTRA stays at the binary's
+own default. A `rocsparse` or `rocsparse_fp16` process writes one row per
+--rocsparse-alg value.
 
 REPS=<n> (default 1) runs every (matrix, algo group) n times, each in a fresh
 process, and tags rows with `rep`. analyze.py takes the per-matrix median, so a
@@ -12,16 +14,19 @@ one-off slow process (seen on odyssey: pds-80 30x slow for every kernel in one
 process, hipSPARSE on cfd1 at 9.3 ms in one process and 0.11 ms in the next)
 cannot decide a matrix's result on its own.
 
-Usage: run200.py <binary> <corpus.csv> <mtx dir> <out.csv>
+Usage: run300.py <binary> <corpus.csv> <mtx dir> <out.csv>
 """
 import csv, io, os, subprocess, sys
 from pathlib import Path
 
-ALGOS = os.environ.get('ALGOS', 'rocsparse rocsparse_fp16 vcsr_mc vcsr_mc_fp32').split()
+ALGOS = os.environ.get('ALGOS', 'rocsparse rocsparse_fp16 vcsr_mc vcsr_mc_fp32').replace(',', ' ').split()
 
 FIELDS = ['gpu', 'sm', 'mtx', 'O', 'segw', 'bundle', 'tileK', 'repeat',
           'algo', 'ms', 'gflops', 'validation', 'rel_l2', 'setup_ms', 'nnz', 'rep',
-          'ms_mean', 'ms_median', 'convert_ms', 'upload_ms']
+          'ms_mean', 'ms_median', 'convert_ms', 'upload_ms',
+          # VCSR format statistics (empty for the rocSPARSE rows)
+          'groups', 'items', 'chunk', 'padded_slots', 'nnz_vcsr', 'useful_frac', 'slot_fill',
+          'segs_per_row']
 REPS = int(os.environ.get('REPS', '1'))
 # Extra command-line arguments appended to every invocation (e.g. an accuracy run:
 # EXTRA="--check cpu --lenient --bdist normal --repeat 1 --warmup 0").
@@ -53,6 +58,7 @@ def run(binary, corpus, mtxdir, out):
                           file=sys.stderr)
                     continue
                 for row in csv.DictReader(io.StringIO(r.stdout)):
+                    row['mtx'] = mtx.name
                     row['nnz'] = m['nnz']
                     row['rep'] = rep
                     w.writerow(row)

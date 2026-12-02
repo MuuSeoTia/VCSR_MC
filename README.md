@@ -27,11 +27,17 @@ This builds `build/spmm_vcsr`. The GPU target is detected with `rocminfo`; set `
 Defaults:
 - kernels `rocsparse`, `rocsparse_fp16`, `vcsr_mc` and `vcsr_mc_fp32`;
 - rocSPARSE algorithms: hipSPARSE default, row_split, nnz_split and merge_path;
-- S = 32, T_k = 128, O = 128 (`--segw`, `--tileK` and `--O` take lists to sweep);
+- S = 32 (`--segw` accepts `16 32 48 64 96 128 auto`), T_k = 128 (`--tileK` accepts `16 32 64 128 256 512`), O = 128;
 - 3 warm-up launches, then the median of 10 timed launches;
 - 3 fresh processes per (matrix, kernel), with noisy matrices rerun.
 
 `./run.sh --help` lists every option.
+
+For a single-command reproduction with ROCm/rocSPARSE provenance, FP64 CPU-oracle smoke check, strict zero-failure check, and size-bucketed + conversion-cost summary (recommended for external verification):
+
+```bash
+./reproduce_amd.sh --matrices matrices300 --O "128 256 512" --segw auto --tileK "128 256"
+```
 
 Every result is validated against hipSPARSE.
 

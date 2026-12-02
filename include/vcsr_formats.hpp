@@ -10,7 +10,7 @@
 // Factor A is divided by before FP16 conversion (and C multiplied by after); vcsr_mc.cu.
 float half_scale(const CSR &csr);
 
-// Column offset stored for a padding slot. Real offsets are < segw <= 64, so the kernels
+// Column offset stored for a padding slot. Real offsets are < segw <= 128, so the kernels
 // skip any offset >= SW. Padding must not be written as offset 0 / value 0: it would race
 // with a real entry at offset 0 of the same row in the same scatter pass.
 constexpr uint8_t VCSR_PAD = 0xFF;
@@ -38,10 +38,13 @@ struct VCSRMC {
     bool fp32{false};   // `vcsr_mc_fp32`: FP32 operands and MFMA, no FP16 conversion, scale = 1
     VCSRMCStats stats;
 };
-// segw: 16, 32, 48 or 64.
+// Choose segment width S from matrix size, average degree, precision and O (--segw auto).
+int choose_adaptive_segw(const CSR &csr, bool fp32, int O);
+// segw: 16, 32, 48, 64, 96 or 128.
 VCSRMC csr_to_vcsr_mc(const CSR &csr, bool fp32 = false, int segw = 32);
 void upload_vcsr_mc_device(const VCSRMC &V);
 // Times the whole operation, including the clear of C that the MFMA kernel's atomics require.
-void run_vcsr_mc_spmm_gpu(const VCSRMC &V, const float* dB, int O, int tileK,
+// dB points to _Float16[N*O] when V.fp32 is false, or float[N*O] when V.fp32 is true.
+void run_vcsr_mc_spmm_gpu(const VCSRMC &V, const void* dB, int O, int tileK,
                               float* dC, hipStream_t st, float &ms);
 void destroy_vcsr_mc_device(hipStream_t st);

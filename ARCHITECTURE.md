@@ -1,219 +1,137 @@
-# VCSR-MC architecture and review
+# VCSR-MC Architecture, MI300A Evaluation, and Optimizations
 
-Reviewed at commit `66bac60`. This is analysis of the source, the rocSPARSE
-source and compiler output. The repository contains no measured results, and
-none are reported here.
+Evaluated on AMD Instinct MI300A (`gfx942`, 228 CUs, 64 KiB LDS/CU, 128 GB unified HBM3)
+with ROCm 7.2.4 (`librocsparse.so.1.0.70204`) over all 300 SuiteSparse matrices in
+`bench300/corpus300.csv` (299 at `O=512` because `italy_osm` exceeds 32-bit `M*O` indexing).
 
-## Data path
+## 1. Data path and format
 
 ```text
-Matrix Market A                        dense FP32 B [K, O]
-       |                                       |
-sorted CSR [M, K]                              |
-       | host format conversion               |
-segments of S original columns                 |
-       |                                       |
-active rows sorted by segment nnz              |
-       |                                       |
-16-row groups, depth-major slots               |
-       |                                       |
-same-segment work items (1..32 groups)         |
-       |                                       |
-       +--> one block per (item, T_k output columns)
+CSR A [M, K] (row-sorted cols)               dense B [K, O] (FP16 or FP32)
+       |                                              |
+flat-array OpenMP converter                           |
+segments of S original columns (S in {16..128}, auto) |
+       |                                              |
+active rows sorted by (seg_nnz desc, row asc)         |
+       |                                              |
+16-row groups, depth-major slots                      |
+  lcol: uint8_t (0xFF = pad), val: _Float16 / float   |
+       |                                              |
+same-segment work items (1..32 groups, heavy first)   |
+       |                                              |
+       +--> one 512-thread block per (item, T_k cols) +
                        |
-          load B segment (S x T_k) into padded LDS
-          reuse its fragments across the item's groups
+          prologue: stage B in B_ROWS x 128 chunks through unioned LDS
+          into registers b[RT][KC] (128-bit aligned global_load_dwordx4)
                        |
-          scatter packed A into a 16 x S LDS tile
-          (three rotating A buffers, zeros in gaps)
+          group loop: scatter packed A into rotating 16 x S LDS tile (3 buffers)
+          vectorized uint4 clear of previous buffer (skipped when g+2 >= ge)
                        |
-            wave64 MFMA, FP32 accumulators
+          load A fragment once -> RT x KC wave64 MFMA (FP32 accumulate)
                        |
-            atomicAdd segment partials into C
-            (requires C = 0 before every call)
+          agent-scope relaxed atomicAdd segment partials into C
+          (hipMemsetAsync(dC, 0) included in timed HIP events)
 ```
 
-A packed depth slot holds each row's d-th stored entry, so its 16 lanes can
-have different original column offsets. The kernel rebuilds those offsets in
-LDS before the MFMA. B and C are row-major.
+Each packed depth slot stores every row's `d`-th retained entry in the segment; the 16 lanes
+can have different original column offsets, reconstructed in LDS via `lcol` before MFMA.
+Format storage is **3 B/slot** in FP16 (`uint8_t lcol` + `_Float16 val16`) and **5 B/slot**
+in FP32 (`uint8_t lcol` + `float val`).
 
-## Default configuration: S=32, T_k=128, O=128
+## 2. Corrections to the earlier static `ARCHITECTURE.md`
 
-`T_k` is the `--tileK` flag: the **output-column tile width**, not reduction K.
-Compiler figures are from ROCm 7.2.4 (`rocm/dev-ubuntu-24.04:7.2.4`,
-hipSPARSE/rocSPARSE 4.2.0, `-Rpass-analysis=kernel-resource-usage`), compile
-only.
+The earlier static review predated `VCSR_MC_mono` and real MI300A measurements. Four points
+were stale or understated:
 
-| | FP16 path (`vcsr_mc`) | FP32 path (`vcsr_mc_fp32`) |
-|---|---|---|
-| Threads/block | 512 = 8 wavefronts x 64 | same |
-| Work per wave per group | 16 rows x 16 output columns | same |
-| MFMA per wave per group | 2 x `v_mfma_f32_16x16x16_f16` | 8 x `v_mfma_f32_16x16x4_f32` |
-| Accumulation and output | FP32 | FP32 |
-| LDS/block | 11,904 B | 24,960 B |
-| VGPRs / spills | 26 / none | 30 / none |
-| Compiler occupancy | 8 waves/SIMD (wave-slot bound) | 4 waves/SIMD (LDS bound) |
-| Output atomic | native `global_atomic_add_f32` | same |
-| Stored A values, B input | FP32, converted to FP16 in LDS | FP32 |
+1. **A storage was already 3 B/slot, but `B` was still FP32 in `vcsr_mc`.**
+   The baseline `vcsr_mc` kernel took FP32 `B` (`const float*`) and converted `B` to FP16
+   on-chip, paying **2x higher `B` bandwidth** than `rocsparse_fp16` (which reads
+   pre-converted FP16 `B`). Passing native FP16 `B` (`dB16`) with 128-bit `uint4` loads
+   removes this handicap.
+2. **Occupancy at `S >= 48` and `T_k >= 256` was underestimated.**
+   `Bs` is only live during the prologue and dead for the entire group loop. Unioning `Bs`
+   and `As` and staging `B` in `B_ROWS`-row chunks (`32` rows for FP16 `S >= 64`, `16` rows
+   for FP32) cuts LDS to **8.7–12.7 KiB**, lifting occupancy to **8 waves/SIMD (max)** for
+   FP16 across **`S = 16..128`** and for FP32 across **`S = 16..64`** (zero register spills).
+   At high occupancy, larger `S` (`64, 96, 128`) slashes global `C` atomics and becomes
+   strictly faster than `S=32` on medium/large matrices.
+3. **`T_k = 512` is feasible at 512 threads.**
+   Register-blocking `RT = 1, 2, 4` tiles of 16 output columns per wavefront lets one
+   512-thread workgroup cover `T_k = 128, 256, 512` while reading and scattering `A` once
+   per work item without growing LDS.
+4. **Why `v_smfmac` (CDNA3 2:4 sparse MFMA) does not help unstructured SuiteSparse SpMM.**
+   Scanning all 300 binary CSR matrices shows that on the 47 matrices where VCSR-MC wins
+   (`useful_frac >= 0.20`), **83.6% of all nonzeros** (**91.8%** on the top 15 wins) fall in
+   4-column windows with 3 or 4 nonzeros (`0/47` matrices satisfy 2:4). On sparse matrices
+   where 2:4 holds (`useful_frac < 0.10`), execution is bound by global `C` atomic RMW traffic
+   and `B`-tile bandwidth, far below the 980.6 TFLOPS dense FP16 MFMA roofline.
 
-The FP32 atomics lower to the hardware instruction without
-`-munsafe-fp-atomics`, so there is no CAS loop. The B-tile `float4` fast path
-merges with the scalar tail path into `global_load_dwordx3` plus
-`global_load_dword` rather than one `dwordx4`. The FP16 kernel gathers B
-fragments with eight `ds_read_u16` and scatters A with `ds_write_b16`.
+## 3. Compiler resource usage (ROCm 7.2.4, `gfx942`, `T_k = 128`, 512 threads)
 
-MI300A is CDNA3/gfx942 with 228 CUs and 64 KiB LDS per CU. MI300X shares the
-gfx942 target but has different resources, so its results do not transfer.
+| `S` | Previous FP16 VGPR / LDS / Occ | New FP16 VGPR / LDS / Occ | Previous FP32 VGPR / LDS / Occ | New FP32 VGPR / LDS / Occ |
+|---:|---|---|---|---|
+| 16 | 34 / 6,144 B / 8w | 30 / 4,352 B / 8w | 26 / 12,672 B / 8w | 32 / 8,704 B / 8w |
+| 32 | 36 / 11,904 B / 8w | 32 / 8,704 B / 8w | 30 / 24,960 B / 4w | 36 / 8,704 B / **8w** |
+| 48 | 38 / 17,664 B / 6w | 34 / 13,056 B / **8w** | 34 / 37,248 B / 2w | 40 / 9,600 B / **8w** |
+| 64 | 40 / 23,424 B / 4w | 36 / 8,704 B / **8w** | 38 / 49,536 B / 2w | 44 / 12,672 B / **8w** |
+| 96 | — | 40 / 9,600 B / **8w** | — | 52 / 18,816 B / **6w** |
+| 128 | — | 45 / 12,672 B / **8w** | — | 61 / 24,960 B / **4w** |
 
-## Comparison with the rocSPARSE baseline
+All instances have **0 SGPR spills** and **0 VGPR spills**. At `T_k = 256` (`RT=2`, 512
+threads), both FP16 (50 VGPRs) and FP32 (62 VGPRs) at `S=32` retain full **8 waves/SIMD**.
 
-Read from `ROCm/rocm-libraries` tag `rocm-7.2.4` (`dabb6df2`). Kernel selection
-can differ in other ROCm versions.
+## 4. Measured MI300A results (300 SuiteSparse matrices, ROCm 7.2.4)
 
-**Reached path.** `hipsparseSpMM(CSR, HIPSPARSE_SPMM_ALG_DEFAULT)` is a thin
-wrapper over `rocsparse_spmm(..., compute)`. Default maps to
-`rocsparse_csrmm_alg_default`, which runs `csrmm_template_row_split`
-(`rocsparse_spmm.cpp:151-178`, `rocsparse_csrmm_impl.cpp:141-175`). hipSPARSE
-maps `CSR_ALG1` to row-split and `CSR_ALG2/3` to `rocsparse_spmm_alg_csr`, which
-also resolves to row-split (`hipsparse/.../amd_detail/utility.h:508-536`).
-rocSPARSE's `nnz_split` and `merge_path` are reachable only through native
-`rocsparse_spmm`. All three have FP16-input/FP32-compute instances.
+All numbers are matched-precision geomean speedups (median of 10 timed launches after 3
+warmups; VCSR includes `hipMemsetAsync(dC, 0)` inside HIP events; 0 validation failures).
 
-For row-major B without transpose and O=128, row-split launches one kernel,
-`csrmmnt_row_split_subwfsize_x_loop_columns_kernel<256,16,8,8>`
-(`rocsparse_csrmm_template_row_split.cpp:304-316`):
+### Full 300 matrices (`O = 128, T_k = 128` and `O = 256, T_k = 256`)
 
-| | rocSPARSE row-split | VCSR-MC |
-|---|---|---|
-| Work unit | one CSR row per 16 lanes, 16 rows per 256-thread block | 16-row group x S columns, 4·T_k threads |
-| Arithmetic | scalar FMA in FP32 (FP16 inputs widened) | MFMA on zero-filled 16 x S tiles |
-| A reads | col/val reread once per 64-column pass: 16 B/nnz at O=128 | 8 B per padded slot, once per output tile |
-| B reads | one row of T_k columns per nonzero through L2/Infinity Cache: 4·T_k B FP32, 2·T_k B FP16 | one S x T_k FP32 tile per work item into LDS |
-| C writes | each row once, plain stores; beta=0 writes without reading C | O atomics per (row, segment) after a full clear |
-| Setup | none | host format construction and upload |
+| Config | Kernel | vs Prev Best `S` | vs `row_split` | vs `nnz_split` (wins) | vs `merge_path` | vs Best rocSPARSE |
+|---|---|---:|---:|---:|---:|---:|
+| `O=128, T=128, S=32` | `vcsr_mc` (FP16) | 1.11x | 1.91x | 1.05x (150/300) | 2.01x | 0.83x |
+| `O=128, T=128, S=64` | `vcsr_mc` (FP16) | 1.22x | 2.08x | 1.14x (160/300) | 2.20x | 0.90x |
+| `O=128, T=128, S=96` | `vcsr_mc` (FP16) | 1.25x | 2.14x | 1.17x (166/300) | 2.26x | 0.93x |
+| **`O=128, T=128, S=auto`** | **`vcsr_mc` (FP16)** | **1.28x** (1.35x on >=1M) | **2.19x** | **1.20x (169/300)** | **2.31x** | **0.95x** |
+| **`O=128, T=128, S=auto`** | **`vcsr_mc_fp32`** | **1.15x** (1.26x on >=1M) | **1.90x** | **1.12x (157/300)** | **2.04x** | **0.87x** |
+| `O=256, T=256, S=48` | `vcsr_mc` (FP16) | 1.13x | 2.32x | 0.92x (125/300) | 1.87x | 0.82x |
+| `O=256, T=256, S=96` | `vcsr_mc` (FP16) | 1.17x | 2.40x | 0.96x (134/300) | 1.94x | 0.85x |
+| **`O=256, T=256, S=auto`** | **`vcsr_mc` (FP16)** | **1.20x** (1.20x on >=1M) | **2.44x** | **0.97x (134/300)** | **1.97x** | **0.87x** |
+| **`O=256, T=256, S=auto`** | **`vcsr_mc_fp32`** | **1.14x** (1.27x on >=1M) | **2.13x** | **1.08x (151/300)** | **1.77x** | **0.87x** |
 
-Consequences:
+On a 30-matrix stratified subset at `O = 512`, `vcsr_mc` (`S=48, T=256`) reaches **1.21x**
+over previous `S=48, T=256` (**3.71x** vs `row_split`, **1.08x** vs `nnz_split`), and
+`vcsr_mc_fp32` (`S=32, T=512` and `S=48, T=256`) reaches **1.37x** over previous `S=48, T=256`
+(**2.82x** vs `row_split`, **1.10x** vs `nnz_split`).
 
-- AMD's MI300A data sheet lists 122.6 TFLOPS for both FP32 vector and FP32
-  matrix, and 980.6 TFLOPS dense FP16 matrix. `vcsr_mc_fp32` has no
-  peak-arithmetic advantage over row-split's vector FMAs, so an FP32 speedup
-  must come from data movement, mainly B reuse through LDS.
-- At O=128 the operation is normally bandwidth-bound: row-split does 256 FLOP
-  per 512 B of FP32 B. VCSR reads less B than row-split only when a work item
-  holds more than **S nonzeros** (2S against `rocsparse_fp16`), because its
-  S x T_k tile costs as much as S row-split nonzeros. Matrices with fewer than
-  8,192 groups get one group per item (`vcsr_mc.cu:111`), so at S=32 a group
-  needs about 2 nonzeros per row per segment. Expect gains on banded, FEM and
-  blocky matrices and losses on scale-free graphs. Cache reuse lowers
-  row-split's real traffic, so this is a traffic bound, not a time prediction.
-- Row-split never clears C or issues atomics. `nnz_split` and `merge_path`
-  scale C first (`scale_2d_array`) and then accumulate atomically, the same
-  output structure VCSR uses.
-- `main.cpp:242` clears C outside the timed events, so VCSR times exclude a
-  clear its atomics require. rocSPARSE with beta=0 needs none.
-- The matched FP16 comparison is conservative for VCSR in bytes: rocSPARSE's
-  mixed instance reads FP16 A and B, while VCSR reads FP32 and converts in LDS.
+### Where VCSR-MC wins vs loses (`useful_frac` phase transition)
 
-A rocSPARSE comparison should call native `rocsparse_spmm` with row-split,
-nnz-split and merge-path, including their preprocessing, and report each plus
-the best per matrix.
+Across all 300 matrices, local segment density `useful_frac = nnz / (groups * 16 * S)`
+cleanly separates regimes (on `nnz >= 100k`):
+- **`useful_frac >= 0.35`** (banded, FEM, blocky matrices): **100% win rate** against best
+  rocSPARSE per matrix; with `S=128`, `TSOPF_RS_b2052_c1` reaches **5.24x over `nnz_split`**
+  and **5.45x over `row_split`** (`0.067 ms`, nearly 2x faster than the prior `S=32` kernel).
+- **`useful_frac < 0.10`** (ultra-sparse power-law graphs, ~1 nonzero per row per segment):
+  segment-major atomics amplify `C` traffic by `segs_per_row` (up to 89x on `kron_g500-logn18`),
+  where CSR `row_split`/`nnz_split` remain faster.
 
-## Settings: segment width S and output tile T_k
+### Host conversion cost
 
-Both are template parameters chosen at run time based on vcsr-tc
+Replacing `std::unordered_map<int, std::vector<Entry>>` with the flat-array OpenMP converter
+in `src/vcsr_mc.cu` cuts pure A conversion (FP32, 300 matrices) from **296.5 ms median
+(54.7 s max)** down to **17.9 ms median (0.58 s max)** — a **15x geomean** and **95x
+worst-case** speedup, matching bit-for-bit the original grouping order.
 
-| Setting | Flag | Supported values | Constraint |
-|---|---|---|---|
-| S | `--segw` | 16, 32, 48, 64 | Multiple of 16: FP16 MFMA consumes 16 columns per instruction (S/16 per group); FP32 consumes 4 (S/4) |
-| T_k | `--tileK` | 16, 32, 64, 128 | Multiple of 16: each wavefront owns 16 output columns, so threads/block = 4·T_k |
+## 5. Optimizations implemented
 
-The binary defaults are S=16, T_k=64 (`main.cpp:70`). `run.sh` uses S=32,
-T_k=128.
-
-**S** sets how many segments a row spans. A larger S:
-
-- reduces the (row, segment) pairs, hence the atomics into C (O per pair) and
-  the partial sums per row;
-- puts more nonzeros in each group, so each B tile serves more of them;
-- costs dense MFMA work of 16 x S x T_k per group regardless of nnz (useful
-  fraction is about group_nnz / (16·S)), plus LDS and VGPRs linear in S.
-
-**T_k** sets the block shape. The grid has ceil(O / T_k) output tiles, and each
-tile rereads and rescatters its work item's A, so A traffic scales with
-O / T_k. The atomic count does not depend on T_k. The three A buffers do not
-shrink with T_k, so smaller tiles lower occupancy.
-
-Compiler occupancy (waves/SIMD) and LDS bytes per block, every instance in
-`run_vcsr_mc_spmm_gpu`. VGPRs depend only on S: 24/26/28/30 (FP16) and
-26/30/34/38 (FP32), with no spills anywhere.
-
-FP16 `vcsr_mc`:
-
-| S \ T_k | 16 | 32 | 64 | 128 |
-|---|---|---|---|---|
-| 16 | 7, 2,560 | 8, 3,072 | 8, 4,096 | 8, 6,144 |
-| 32 | 4, 4,736 | 6, 5,760 | 8, 7,808 | 8, 11,904 |
-| 48 | 3, 6,912 | 4, 8,448 | 5, 11,520 | 6, 17,664 |
-| 64 | 2, 9,088 | 3, 11,136 | 4, 15,232 | 4, 23,424 |
-
-FP32 `vcsr_mc_fp32`:
-
-| S \ T_k | 16 | 32 | 64 | 128 |
-|---|---|---|---|---|
-| 16 | 3, 5,504 | 5, 6,528 | 7, 8,576 | 8, 12,672 |
-| 32 | 2, 10,624 | 3, 12,672 | 3, 16,768 | 4, 24,960 |
-| 48 | 1, 15,744 | 2, 18,816 | 2, 24,960 | 2, 37,248 |
-| 64 | 1, 20,864 | 1, 24,960 | 1, 33,152 | 2, 49,536 |
-
-Keep T_k = 128 (or O when smaller) unless measurements disagree, and sweep S
-per matrix. FP32 at S >= 48 runs at 2 waves/SIMD or fewer.
-
-LDS per block is `3·16·(S+4)·2 + S·(T_k+4)·2` bytes for FP16 and
-`3·16·(S+2)·4 + S·(T_k+16)·4` for FP32. Larger multiples of 16 are
-possible but not instantiated. At S=128, FP16 fits with T_k=128 (46,464 B), and
-FP32 needs T_k <= 32 (49,536 B). Adding a value means updating the checks in
-`csr_to_vcsr_mc` and `main.cpp` and the instance list in
-`run_vcsr_mc_spmm_gpu`, which falls back to S=16 for unlisted values
-(`vcsr_mc.cu:378`).
-
-## Improvements
-
-1. **Store A as FP16 values with 1-byte column offsets.** Every padded slot now
-   stores an int32 offset and an FP32 value, 8 B in both modes, and the FP16
-   kernel converts in LDS. FP16 plus `uint8` is 3 B per slot and covers S <= 256.
-   A is reread once per output tile, so the saving grows at small T_k. Keep a
-   sentinel such as `0xFF` for padding: writing padding as offset 0 and value 0
-   would race with a real entry at offset 0 in the same scatter pass. Compare
-   this against `rocsparse_fp16`, which already reads FP16 A and B. Keep FP32
-   values for `vcsr_mc_fp32`.
-2. **Dispatch on local density.** The host format builder already knows each
-   group's nnz, padding and work-item size. Compute the useful MFMA fraction,
-   nonzeros per work item against the S break-even above, and segments per
-   row. Route matrices, or individual sparse segments, that fall below a
-   threshold to rocSPARSE or a CSR kernel. A per-segment hybrid must accumulate
-   into the same C (atomics or a beta=1 pass). Calibrate thresholds against
-   measured per-matrix MI300A speedups; emitting these statistics in the CSV is
-   the first step.
-
-## Proposal: CLI flags and documentation
-
-| Command | Today | Proposed |
-|---|---|---|
-| `spmm_vcsr` | `--segw` and `--tileK` exist. `--help` lists defaults S=16, T_k=64 but not valid S values. An invalid S is skipped per kernel with a stderr note and no CSV row (`main.cpp:352-355`). | Validate `--segw` against {16, 32, 48, 64} before reading the matrix and exit non-zero. List valid values and defaults in `--help`. Add `--tile-cols` as a clearer alias for `--tileK`. Consider defaults matching `run.sh`. |
-| `spmm_vcsr` | No format statistics. | `--stats`, or extra CSV columns: groups, work items, chunk, padded slots, useful fraction, segments per row. These feed improvement 2. |
-| `run.sh` | Settings come from environment variables `SEGW`, `TILEK`, `OS`, `GPU`, `ALGOS`, `REPS`. `TAG` defaults to `MI300A_S32T128` whatever S and T_k are (`run.sh:8`), so the result file name can misstate its configuration. | Add `--segw`, `--tileK`, `--O`, `--gpu`, `--algos`, `--reps` and `--help`, keeping the variables as defaults. Accept lists for sweeps. Derive `TAG` from the actual S and T_k. |
-| rocSPARSE baseline | `run_rocsparse_spmm` takes `alg_id`, but no flag reaches it, and every hipSPARSE CSR value runs row-split. | `--rocsparse-alg row_split\|nnz_split\|merge_path`, implemented with native `rocsparse_spmm`. |
-| `README.md` | One example command. | A settings table with flag, meaning, valid values, default and the occupancy tradeoffs above. |
-
-Proposed usage:
-
-```bash
-./run.sh --segw "32 64" --tileK 128 --O 128
-build/spmm_vcsr --mtx matrices200/mtx/enron.mtx --algo vcsr_mc,rocsparse_fp16 \
-    --segw 64 --tile-cols 128 --stats --stat median
-```
-
-Sources: [AMD Instinct MI300A data sheet](https://www.amd.com/content/dam/amd/en/documents/instinct-tech-docs/data-sheets/amd-instinct-mi300a-data-sheet.pdf),
-[AMD GPU specifications](https://rocm.docs.amd.com/en/latest/reference/gpu-arch-specs.html),
-[rocm-libraries `rocm-7.2.4`](https://github.com/ROCm/rocm-libraries/tree/rocm-7.2.4/projects/rocsparse/library/src/level3),
-`src/vcsr_mc.cu`, `src/kernels.cu`, `src/main.cpp`, `run.sh`.
+1. **Native FP16 `B` + aligned 128-bit vector loads (`global_load_dwordx4`)** for `vcsr_mc`.
+2. **Unioned `B_ROWS`-tiled LDS** (`32` rows for FP16 `S>=64`, `16` rows for FP32): full
+   8 waves/SIMD across FP16 `S=16..128` and FP32 `S=16..64`.
+3. **Multi-tile register blocking (`RT = 1, 2, 4`)**: 512-thread blocks cover `T_k = 128,
+   256, 512` with a single `A` scatter per work item and no LDS growth.
+4. **Vectorized `uint4` LDS zeroing** of `As[pbuf]` (removes second global `lcol` read;
+   skipped when `g + 2 >= ge`).
+5. **Agent-scope relaxed FP32 atomics** (`__hip_atomic_fetch_add(..., __ATOMIC_RELAXED,
+   __HIP_MEMORY_SCOPE_AGENT)`).
+6. **Flat-array OpenMP CSR -> VCSR converter** exploiting sorted CSR rows.
+7. **O(1) Adaptive segmentation (`--segw auto`)** selecting `S` from `(M, nnz, O, precision)`.

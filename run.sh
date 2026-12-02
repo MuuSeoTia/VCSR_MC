@@ -12,9 +12,9 @@ Every option also reads an environment variable of the same name (in brackets),
 which supplies the default. List options take space- or comma-separated values
 and sweep every combination; each one writes its own CSV.
 
-  --segw <list>           VCSR segment width S: 16 32 48 64        [SEGW=32]
+  --segw <list>           VCSR segment width S: 16 32 48 64 96 128 auto [SEGW=32]
   --tileK, --tile-cols <list>
-                          output columns per block T_k: 16 32 64 128 256
+                          output columns per block T_k: 16 32 64 128 256 512
                           (capped at O)                            [TILEK=128]
   --O <list>              dense columns of B and C                 [OS=128]
   --algos <list>          kernels, one process each                [ALGOS=rocsparse
@@ -76,10 +76,10 @@ export ALGOS=$(echo "$ALGOS" | tr ',' ' ')
 ROCSPARSE_ALG=$(echo "$ROCSPARSE_ALG" | tr ' ' ',' | sed 's/,,*/,/g; s/^,//; s/,$//')
 export REPS
 for S in $SEGWS; do
-  case "$S" in 16|32|48|64) ;; *) echo "--segw must be 16, 32, 48 or 64 (got $S)" >&2; exit 2 ;; esac
+  case "$S" in 16|32|48|64|96|128|auto) ;; *) echo "--segw must be 16, 32, 48, 64, 96, 128 or auto (got $S)" >&2; exit 2 ;; esac
 done
 for T in $TILEKS; do
-  case "$T" in 16|32|64|128|256) ;; *) echo "--tileK must be 16, 32, 64, 128 or 256 (got $T)" >&2; exit 2 ;; esac
+  case "$T" in 16|32|64|128|256|512) ;; *) echo "--tileK must be 16, 32, 64, 128, 256 or 512 (got $T)" >&2; exit 2 ;; esac
 done
 for O in $OS; do
   case "$O" in ''|*[!0-9]*|0) echo "--O must be a positive integer (got $O)" >&2; exit 2 ;; esac
@@ -97,6 +97,8 @@ LOG="logs/run_${TAG}_$(date -u +%Y%m%dT%H%M%SZ).log"
 [ -d "$D/mtx" ]        || { echo "fetch first: ./get_matrices.sh"; exit 1; }
 {
   echo "### host: $(hostname)   $(date -u +%Y-%m-%dT%H:%M:%SZ)"
+  echo "### rocm: $(cat /opt/rocm/.info/version 2>/dev/null || echo unknown)   $(hipcc --version 2>/dev/null | head -1)"
+  echo "### rocsparse: $(readlink -f /opt/rocm/lib/librocsparse.so 2>/dev/null || echo unknown)"
   rocm-smi --showproductname 2>/dev/null | grep -E "Card Series|GFX Version" | head -2
   echo "### corpus: $CORPUS ($(($(wc -l < "$CORPUS")-1)) matrices)"
   echo "### protocol: repeat=10 warmup=$WARMUP, mean and median recorded; S in {$SEGWS}; T_k in {$TILEKS} (capped at O); O in {$OS}"

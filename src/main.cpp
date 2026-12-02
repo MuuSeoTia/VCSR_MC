@@ -49,8 +49,8 @@ static void usage() {
 "\n"
 "Options (default in brackets):\n"
 "  --O <n>                     dense columns of B and C [128]\n"
-"  --segw <S>                  VCSR segment width: 16, 32, 48, 64 [32]\n"
-"  --tileK, --tile-cols <T>    output columns per block: 16, 32, 64, 128, 256 [128]\n"
+"  --segw <S>                  VCSR segment width: 16, 32, 48, 64, 96, 128, auto [32]\n"
+"  --tileK, --tile-cols <T>    output columns per block: 16, 32, 64, 128, 256, 512 [128]\n"
 "  --rocsparse-alg <list>      hipsparse, row_split, nnz_split, merge_path, all [hipsparse]\n"
 "                              rows are named rocsparse[_fp16] for hipsparse and\n"
 "                              rocsparse[_fp16]_<alg> for the native algorithms\n"
@@ -104,7 +104,7 @@ static int benchmark_main(int argc, char** argv) {
     std::string cache_dir = cache_env ? cache_env : "";
     std::string bdist = "pattern";
     std::string stat = "median";
-    bool csv = false, lenient = false, print_stats = false, cache_only = false;
+    bool csv = false, lenient = false, print_stats = false, cache_only = false, segw_auto = false;
     static option opts[] = {
         {"mtx", required_argument, nullptr, 'm'}, {"O", required_argument, nullptr, 'o'},
         {"segw", required_argument, nullptr, 's'},
@@ -127,7 +127,10 @@ static int benchmark_main(int argc, char** argv) {
         switch (opt) {
             case 'm': mtx = optarg; break;
             case 'o': O = positive_int(optarg); break;
-            case 's': segw = positive_int(optarg); break;
+            case 's':
+                if (std::string(optarg) == "auto") { segw_auto = true; segw = 32; }
+                else { segw_auto = false; segw = positive_int(optarg); }
+                break;
             case 't': tileK = positive_int(optarg); break;
             case 'r': repeat = positive_int(optarg); break;
             case 'w': warmup = integer_at_least(optarg, 0); break;
@@ -197,10 +200,10 @@ static int benchmark_main(int argc, char** argv) {
         throw std::runtime_error("Unknown reordering: " + reorder);
     if (stat != "mean" && stat != "median")
         throw std::runtime_error("Unknown --stat: " + stat + " (mean|median)");
-    if (tileK != 16 && tileK != 32 && tileK != 64 && tileK != 128 && tileK != 256)
-        throw std::runtime_error("--tileK must be one of 16, 32, 64, 128, 256");
-    if (segw != 16 && segw != 32 && segw != 48 && segw != 64)
-        throw std::runtime_error("--segw must be one of 16, 32, 48, 64");
+    if (tileK != 16 && tileK != 32 && tileK != 64 && tileK != 128 && tileK != 256 && tileK != 512)
+        throw std::runtime_error("--tileK must be one of 16, 32, 64, 128, 256, 512");
+    if (!segw_auto && segw != 16 && segw != 32 && segw != 48 && segw != 64 && segw != 96 && segw != 128)
+        throw std::runtime_error("--segw must be one of 16, 32, 48, 64, 96, 128, auto");
 
     if (cache_only) {
         if (cache_dir.empty()) throw std::runtime_error("--cache-only needs --cache-dir or VCSR_MTX_CACHE");
@@ -292,7 +295,9 @@ static int benchmark_main(int argc, char** argv) {
                        const float& setup_ms, float convert_ms = 0.f, float upload_ms = 0.f,
                        const VCSRMCStats* stats = nullptr) {
         auto iterate = [&]() {
-            CUDA_CHECK(hipMemsetAsync(dC, 0, bytesC, st));
+            // Fill C with NaN (0xFF) when nnz > 0 so neither rocSPARSE (beta=0) nor VCSR
+            // (which must zero C inside its timed interval) can pass vacuously on stale data.
+            CUDA_CHECK(hipMemsetAsync(dC, csr.nnz ? 0xFF : 0, bytesC, st));
             CUDA_CHECK(hipStreamSynchronize(st));
             float ms = 0;
             if (csr.nnz) run(ms);
@@ -310,17 +315,21 @@ static int benchmark_main(int argc, char** argv) {
             std::vector<float> result(elementsC);
             CUDA_CHECK(hipMemcpy(result.data(), dC, bytesC, hipMemcpyDeviceToHost));
             double error2 = 0, reference2 = 0;
-            bool nonfinite = false;
-            for (size_t i = 0; i < result.size(); ++i) {
+            int nonfinite_cnt = 0;
+            const size_t nres = result.size();
+            #pragma omp parallel for schedule(static) reduction(+:error2,reference2,nonfinite_cnt) if(nres >= 100000)
+            for (size_t i = 0; i < nres; ++i) {
                 if (!std::isfinite(result[i])) {
-                    if (!lenient) throw std::runtime_error(name + ": non-finite output");
-                    nonfinite = true;
-                    break;
+                    nonfinite_cnt += 1;
+                } else {
+                    const double error = double(result[i]) - reference[i];
+                    error2 += error * error;
+                    reference2 += reference[i] * reference[i];
                 }
-                const double error = double(result[i]) - reference[i];
-                error2 += error * error;
-                reference2 += reference[i] * reference[i];
             }
+            const bool nonfinite = nonfinite_cnt > 0;
+            if (nonfinite && !lenient)
+                throw std::runtime_error(name + ": non-finite output");
             const double error = std::sqrt(error2), norm = std::sqrt(reference2);
             rel_l2 = norm > 0 ? error / norm : error;
             if (nonfinite) { rel_l2 = INFINITY; failed = true; }
@@ -387,8 +396,12 @@ static int benchmark_main(int argc, char** argv) {
         std::vector<_Float16> val16, B16;
         const float convert = wall_ms([&] {
             val16.resize(csr.nnz); B16.resize(hB.size());
-            for (int i = 0; i < csr.nnz; ++i) val16[i] = (_Float16)(csr.val[i] * inv);
-            for (size_t i = 0; i < hB.size(); ++i) B16[i] = (_Float16)hB[i];
+            const int nnz_n = csr.nnz;
+            const size_t nb = hB.size();
+            #pragma omp parallel for schedule(static) if(nnz_n >= 100000)
+            for (int i = 0; i < nnz_n; ++i) val16[i] = (_Float16)(csr.val[i] * inv);
+            #pragma omp parallel for schedule(static) if(nb >= 100000)
+            for (size_t i = 0; i < nb; ++i) B16[i] = (_Float16)hB[i];
         });
         void *d_val16 = nullptr, *dB16 = nullptr;
         const float upload = wall_ms([&] {
@@ -418,15 +431,31 @@ static int benchmark_main(int argc, char** argv) {
     for (const bool fp32 : {false, true}) {
         const std::string name = fp32 ? "vcsr_mc_fp32" : "vcsr_mc";
         if (!selected(name.c_str())) continue;
-        if (fp32 && tileK == 256 && segw == 64) {
-            fprintf(stderr, "skipping %s: tileK=256 with segw=64 exceeds LDS in FP32\n", name.c_str());
-            continue;
-        }
+        const int eff_segw = segw_auto ? choose_adaptive_segw(csr, fp32, O) : segw;
         VCSRMC V;
-        const float convert = wall_ms([&] { V = csr_to_vcsr_mc(csr, fp32, segw); });
-        const float upload = wall_ms([&] { upload_vcsr_mc_device(V); });
-        measure(name, [&](float& ms) { run_vcsr_mc_spmm_gpu(V, dB, O, tileK, dC, st, ms); },
+        float convert = wall_ms([&] { V = csr_to_vcsr_mc(csr, fp32, eff_segw); });
+        float upload = wall_ms([&] { upload_vcsr_mc_device(V); });
+        void* dB16 = nullptr;
+        if (!fp32) {
+            std::vector<_Float16> B16;
+            convert += wall_ms([&] {
+                B16.resize(hB.size());
+                const size_t nb = hB.size();
+                #pragma omp parallel for schedule(static) if(nb >= 100000)
+                for (size_t i = 0; i < nb; ++i) B16[i] = (_Float16)hB[i];
+            });
+            upload += wall_ms([&] {
+                CUDA_CHECK(hipMalloc(&dB16, sizeof(_Float16) * std::max<size_t>(B16.size(), 1)));
+                CUDA_CHECK(hipMemcpy(dB16, B16.data(), sizeof(_Float16) * B16.size(), hipMemcpyHostToDevice));
+            });
+        }
+        const void* dB_in = fp32 ? static_cast<const void*>(dB) : static_cast<const void*>(dB16);
+        const int saved_segw = segw;
+        segw = eff_segw;
+        measure(name, [&](float& ms) { run_vcsr_mc_spmm_gpu(V, dB_in, O, tileK, dC, st, ms); },
                 convert + upload, convert, upload, &V.stats);
+        segw = saved_segw;
+        if (dB16) CUDA_CHECK(hipFree(dB16));
         destroy_vcsr_mc_device(st);
     }
     CUDA_CHECK(hipStreamDestroy(st));

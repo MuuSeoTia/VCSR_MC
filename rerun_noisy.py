@@ -14,7 +14,7 @@ for path in map(Path, sys.argv[4:]):
     for r in rows:
         ms[(r['mtx'].split('/')[-1][:-4], r['algo'])].append(float(r['ms']))
     noisy = sorted({m for (m, _), v in ms.items() if min(v) > 0 and max(v) / min(v) > SPREAD})
-    O, tk, sw = rows[0]['O'], rows[0]['tileK'], rows[0]['segw']
+    O, tk, sw = rows[0]['O'], rows[0]['tileK'], ('auto' if '_SautoT' in path.name else rows[0]['segw'])
     print(f"{path.name}: S={sw} T_k={tk} O={O}, {len(noisy)} noisy: {' '.join(noisy)}", flush=True)
     if not noisy:
         continue

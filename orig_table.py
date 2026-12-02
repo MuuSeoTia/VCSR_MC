@@ -21,7 +21,8 @@ TABLES = [('rocsparse' + suf, VCSR32, f'FP32: over FP32 rocSPARSE {what}') for s
 
 def config(path):
     r = next(csv.DictReader(open(path)))
-    return f"S{r['segw']}/T{r['tileK']}/O{r['O']}"
+    sw = 'auto' if '_SautoT' in path else r['segw']
+    return f"S{sw}/T{r['tileK']}/O{r['O']}"
 
 
 HEAD = f"{'config':>14}  {'kernel':<26}{'n':>4}{'geomean':>9}{'gstd':>7}{'median':>8}{'min':>7}{'max':>8}{'wins':>9}{'max rel_l2':>12}"

@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # Bar chart + CSV of optimized VCSR-MC (--segw auto) speedup over rocSPARSE
-# baseline (hipSPARSE default), row_split, and nnz_split for FP16 and FP32.
+# row_split and nnz_split for FP16 and FP32.
 # Usage: python3 figures/plot_speedup_opt.py [RESULTS_DIR] [OUT_DIR]
 import csv, glob, math, os, re, statistics, sys
 import matplotlib
@@ -15,9 +15,8 @@ PANELS = [
     ('vcsr_mc_fp32', 'rocsparse', 'FP32', 'vcsr_mc_fp32 (FP32) vs FP32 rocSPARSE'),
 ]
 ALGS = [
-    ('',           'rocSPARSE baseline (default)', '#4a6b8a'),
-    ('_row_split', 'rocSPARSE row_split',          '#2a78d6'),
-    ('_nnz_split', 'rocSPARSE nnz_split',          '#eb6834'),
+    ('_row_split', 'rocSPARSE row_split', '#2a78d6'),
+    ('_nnz_split', 'rocSPARSE nnz_split', '#eb6834'),
 ]
 INK, INK2, GRID, SURF = '#0b0b0b', '#52514e', '#e4e3df', '#fcfcfb'
 
@@ -56,7 +55,7 @@ max_y = 0.0
 
 for ax, (v, base, prec, title) in zip(axes, PANELS):
     ax.set_facecolor(SURF)
-    W, GAP = 0.25, 0.025
+    W, GAP = 0.32, 0.03
     for i, (suf, lab, color) in enumerate(ALGS):
         xs, ys, wins_list = [], [], []
         for j, (O, Tk) in enumerate(ordered):
@@ -72,7 +71,7 @@ for ax, (v, base, prec, title) in zip(axes, PANELS):
                 'geomean_speedup': f'{gm:.3f}', 'median_speedup': f'{med:.3f}',
                 'vcsr_wins': w, 'n': len(ms),
             })
-            xs.append(j + (i - 1) * (W + GAP))
+            xs.append(j + (i - 0.5) * (W + GAP))
             ys.append(gm)
             wins_list.append((w, len(ms)))
             max_y = max(max_y, gm)
@@ -101,7 +100,7 @@ axes[0].set_ylim(0, max_y * 1.18)
 fig.suptitle('VCSR-MC (--segw auto) vs rocSPARSE on AMD MI300A (ROCm 7.2.4, 300 matrices)',
              x=0.015, ha='left', fontsize=12, color=INK)
 h, l = axes[0].get_legend_handles_labels()
-fig.legend(h, l, loc='upper left', bbox_to_anchor=(0.01, 0.92), frameon=False, fontsize=9, ncol=3)
+fig.legend(h, l, loc='upper left', bbox_to_anchor=(0.01, 0.92), frameon=False, fontsize=9, ncol=2)
 fig.text(0.015, 0.01,
          'Matched precision. Bar value = geomean speedup (rocSPARSE / VCSR-MC) over 300 SuiteSparse matrices; '
          'label inside bar = matrices won by VCSR-MC.\n'

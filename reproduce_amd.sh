@@ -139,18 +139,17 @@ for p in csvs:
     mt = {m: {a: med(v) for a, v in d.items()} for m, d in t.items()}
     mc = {m: {a: med(v) for a, v in d.items()} for m, d in c.items()}
     print(f"\n{p}: matrices={len(mt)}/{len(corpus)}, validation_fails={len(fails)}")
-    for cand, rdef, rrow, rnnz in [
-        ("vcsr_mc", "rocsparse_fp16", "rocsparse_fp16_row_split", "rocsparse_fp16_nnz_split"),
-        ("vcsr_mc_fp32", "rocsparse", "rocsparse_row_split", "rocsparse_nnz_split"),
+    for cand, rrow, rnnz in [
+        ("vcsr_mc", "rocsparse_fp16_row_split", "rocsparse_fp16_nnz_split"),
+        ("vcsr_mc_fp32", "rocsparse_row_split", "rocsparse_nnz_split"),
     ]:
         for bname, pred in [("all", lambda n: True), ("<100k", lambda n: n<100_000),
                             ("100k-1M", lambda n: 100_000<=n<1_000_000), (">=1M", lambda n: n>=1_000_000)]:
             ms = [m for m in mt if pred(corpus.get(m, 0)) and cand in mt[m] and rnnz in mt[m]]
             if not ms: continue
-            sd = gm([mt[m][rdef]/mt[m][cand] for m in ms if rdef in mt[m]])
             sr = gm([mt[m][rrow]/mt[m][cand] for m in ms if rrow in mt[m]])
             sn = gm([mt[m][rnnz]/mt[m][cand] for m in ms])
-            print(f"  {cand:13s} [{bname:7s}, n={len(ms):3d}]: vs baseline={sd:.2f}x | vs row_split={sr:.2f}x | vs nnz_split={sn:.2f}x")
+            print(f"  {cand:13s} [{bname:7s}, n={len(ms):3d}]: vs row_split={sr:.2f}x | vs nnz_split={sn:.2f}x")
         convs = [mc[m][cand] for m in mc if cand in mc[m]]
         if convs:
             print(f"  {cand:13s} convert_ms: median={med(convs):.2f} ms, max={max(convs):.1f} ms")

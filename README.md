@@ -33,7 +33,7 @@ Defaults:
 
 `./run.sh --help` lists every option.
 
-For a single-command reproduction with ROCm/rocSPARSE provenance, FP64 CPU-oracle smoke check, strict zero-failure check, and size-bucketed + conversion-cost summary (recommended for external verification):
+For a single-command reproduction with ROCm/rocSPARSE provenance, FP64 CPU-oracle smoke check, strict zero-failure check, and size-bucketed + conversion cost summary
 
 ```bash
 ./reproduce_amd.sh --matrices matrices300 --O "128 256 512" --segw auto --tileK "128 256"
@@ -87,6 +87,4 @@ reference/vcsr_tc.cu         VCSR-TC (Tensor Core CUDA)
 
 ## To do
 
-* "**Conversion cost:** The conversion time from and to CSR, expressed as the number of SpMM calls it takes to recover it. This should include the copy to the host and back when the matrix is already on the device, which is the typical case for our users."
-* "**Matrix size:** The speedup for the larger matrices reported separately, since the smallest ones are likely limited by kernel launch latency."
 * "**FP64:** Since most of our HPC users work in double precision, it would be interesting to understand where the FP64 issues or bottlenecks are for this algorithm."

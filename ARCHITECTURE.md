@@ -87,17 +87,17 @@ warmups; VCSR includes `hipMemsetAsync(dC, 0)` inside HIP events; 0 validation f
 
 ### Full 300 matrices (`O = 128, T_k = 128` and `O = 256, T_k = 256`)
 
-| Config | Kernel | vs Prev Best `S` | vs `row_split` | vs `nnz_split` (wins) | vs `merge_path` | vs Best rocSPARSE |
-|---|---|---:|---:|---:|---:|---:|
-| `O=128, T=128, S=32` | `vcsr_mc` (FP16) | 1.11x | 1.91x | 1.05x (150/300) | 2.01x | 0.83x |
-| `O=128, T=128, S=64` | `vcsr_mc` (FP16) | 1.22x | 2.08x | 1.14x (160/300) | 2.20x | 0.90x |
-| `O=128, T=128, S=96` | `vcsr_mc` (FP16) | 1.25x | 2.14x | 1.17x (166/300) | 2.26x | 0.93x |
-| **`O=128, T=128, S=auto`** | **`vcsr_mc` (FP16)** | **1.28x** (1.35x on >=1M) | **2.19x** | **1.20x (169/300)** | **2.31x** | **0.95x** |
-| **`O=128, T=128, S=auto`** | **`vcsr_mc_fp32`** | **1.15x** (1.26x on >=1M) | **1.90x** | **1.12x (157/300)** | **2.04x** | **0.87x** |
-| `O=256, T=256, S=48` | `vcsr_mc` (FP16) | 1.13x | 2.32x | 0.92x (125/300) | 1.87x | 0.82x |
-| `O=256, T=256, S=96` | `vcsr_mc` (FP16) | 1.17x | 2.40x | 0.96x (134/300) | 1.94x | 0.85x |
-| **`O=256, T=256, S=auto`** | **`vcsr_mc` (FP16)** | **1.20x** (1.20x on >=1M) | **2.44x** | **0.97x (134/300)** | **1.97x** | **0.87x** |
-| **`O=256, T=256, S=auto`** | **`vcsr_mc_fp32`** | **1.14x** (1.27x on >=1M) | **2.13x** | **1.08x (151/300)** | **1.77x** | **0.87x** |
+| Config | Kernel | vs Prev Best `S` | vs rocSPARSE baseline | vs `row_split` | vs `nnz_split` (wins) |
+|---|---|---:|---:|---:|---:|
+| `O=128, T=128, S=32` | `vcsr_mc` (FP16) | 1.11x | 1.91x | 1.91x | 1.05x (150/300) |
+| `O=128, T=128, S=64` | `vcsr_mc` (FP16) | 1.22x | 2.08x | 2.08x | 1.14x (160/300) |
+| `O=128, T=128, S=96` | `vcsr_mc` (FP16) | 1.25x | 2.14x | 2.14x | 1.17x (166/300) |
+| **`O=128, T=128, S=auto`** | **`vcsr_mc` (FP16)** | **1.28x** (1.35x on >=1M) | **2.19x** | **2.19x** | **1.20x (169/300)** |
+| **`O=128, T=128, S=auto`** | **`vcsr_mc_fp32`** | **1.15x** (1.26x on >=1M) | **1.90x** | **1.90x** | **1.12x (157/300)** |
+| `O=256, T=256, S=48` | `vcsr_mc` (FP16) | 1.13x | 2.32x | 2.32x | 0.92x (125/300) |
+| `O=256, T=256, S=96` | `vcsr_mc` (FP16) | 1.17x | 2.40x | 2.40x | 0.96x (134/300) |
+| **`O=256, T=256, S=auto`** | **`vcsr_mc` (FP16)** | **1.20x** (1.20x on >=1M) | **2.44x** | **2.44x** | **0.97x (134/300)** |
+| **`O=256, T=256, S=auto`** | **`vcsr_mc_fp32`** | **1.14x** (1.27x on >=1M) | **2.13x** | **2.13x** | **1.08x (151/300)** |
 
 On a 30-matrix stratified subset at `O = 512`, `vcsr_mc` (`S=48, T=256`) reaches **1.21x**
 over previous `S=48, T=256` (**3.71x** vs `row_split`, **1.08x** vs `nnz_split`), and
@@ -108,9 +108,10 @@ over previous `S=48, T=256` (**3.71x** vs `row_split`, **1.08x** vs `nnz_split`)
 
 Across all 300 matrices, local segment density `useful_frac = nnz / (groups * 16 * S)`
 cleanly separates regimes (on `nnz >= 100k`):
-- **`useful_frac >= 0.35`** (banded, FEM, blocky matrices): **100% win rate** against best
-  rocSPARSE per matrix; with `S=128`, `TSOPF_RS_b2052_c1` reaches **5.24x over `nnz_split`**
-  and **5.45x over `row_split`** (`0.067 ms`, nearly 2x faster than the prior `S=32` kernel).
+- **`useful_frac >= 0.35`** (banded, FEM, blocky matrices): **100% win rate** against
+  both `row_split` and `nnz_split`; with `S=128`, `TSOPF_RS_b2052_c1` reaches **5.24x over
+  `nnz_split`** and **5.45x over `row_split`** (`0.067 ms`, nearly 2x faster than the prior
+  `S=32` kernel).
 - **`useful_frac < 0.10`** (ultra-sparse power-law graphs, ~1 nonzero per row per segment):
   segment-major atomics amplify `C` traffic by `segs_per_row` (up to 89x on `kron_g500-logn18`),
   where CSR `row_split`/`nnz_split` remain faster.

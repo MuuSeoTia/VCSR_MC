@@ -1,0 +1,13 @@
+vcsr_kernel,precision,vs,O,S,T_k,geomean_speedup,median_speedup,vcsr_wins,n
+vcsr_mc,FP16,rocsparse_fp16,128,auto,128,2.189,1.373,187,300
+vcsr_mc,FP16,rocsparse_fp16,256,auto,256,2.442,1.645,192,300
+vcsr_mc,FP16,rocsparse_fp16_row_split,128,auto,128,2.192,1.353,185,300
+vcsr_mc,FP16,rocsparse_fp16_row_split,256,auto,256,2.441,1.654,195,300
+vcsr_mc,FP16,rocsparse_fp16_nnz_split,128,auto,128,1.201,1.155,169,300
+vcsr_mc,FP16,rocsparse_fp16_nnz_split,256,auto,256,0.974,0.883,134,300
+vcsr_mc_fp32,FP32,rocsparse,128,auto,128,1.896,1.202,167,300
+vcsr_mc_fp32,FP32,rocsparse,256,auto,256,2.128,1.370,185,300
+vcsr_mc_fp32,FP32,rocsparse_row_split,128,auto,128,1.896,1.200,170,300
+vcsr_mc_fp32,FP32,rocsparse_row_split,256,auto,256,2.129,1.372,184,300
+vcsr_mc_fp32,FP32,rocsparse_nnz_split,128,auto,128,1.121,1.033,157,300
+vcsr_mc_fp32,FP32,rocsparse_nnz_split,256,auto,256,1.075,1.001,151,300
